@@ -53,53 +53,68 @@ func (db *DB) VectorSearch(ctx context.Context, qv []float32, limit int) ([]int6
 	if len(qv) == 0 {
 		return nil, nil
 	}
-	db.vecMu.RLock()
-	err := db.loadVecCacheLocked()
-	db.vecMu.RUnlock()
-	if err != nil {
+	if err := db.ensureVecCache(); err != nil {
 		return nil, err
 	}
+	q := normalize(qv)
 	type scored struct {
 		id    int64
 		score float64
 	}
-	var all []scored
 	db.vecMu.RLock()
+	all := make([]scored, 0, len(db.vecCache))
 	for id, v := range db.vecCache {
-		all = append(all, scored{id, cosine(qv, v)})
+		// cached vectors are unit length, so the dot product is the cosine
+		if s := dot(q, v); s > 0 {
+			all = append(all, scored{id, s})
+		}
 	}
 	db.vecMu.RUnlock()
 	sort.Slice(all, func(i, j int) bool { return all[i].score > all[j].score })
 	if limit <= 0 || limit > len(all) {
 		limit = len(all)
 	}
-	ids := make([]int64, 0, limit)
-	for _, s := range all[:limit] {
-		if s.score <= 0 {
-			break
-		}
-		ids = append(ids, s.id)
+	ids := make([]int64, limit)
+	for i, s := range all[:limit] {
+		ids[i] = s.id
 	}
 	return ids, nil
 }
 
-// Enrich loads chunk rows plus their document provenance.
+// Enrich loads chunk rows plus their document provenance, in the order of ids.
 func (db *DB) Enrich(ids []int64) ([]Hit, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	hits := make([]Hit, 0, len(ids))
-	for _, id := range ids {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	rows, err := db.sqlDB.Query(
+		`SELECT c.id, c.doc_id, c.text, d.url, d.title, d.doc_type,
+		        datetime(d.fetched_at), d.sha256
+		 FROM chunks c JOIN docs d ON d.id = c.doc_id
+		 WHERE c.id IN (?`+strings.Repeat(",?", len(ids)-1)+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byID := make(map[int64]Hit, len(ids))
+	for rows.Next() {
 		var h Hit
-		err := db.sqlDB.QueryRow(
-			`SELECT c.id, c.doc_id, c.text, d.url, d.title, d.doc_type,
-			        datetime(d.fetched_at), d.sha256
-			 FROM chunks c JOIN docs d ON d.id = c.doc_id WHERE c.id = ?`, id).
-			Scan(&h.ChunkID, &h.DocID, &h.Text, &h.URL, &h.Title, &h.DocType, &h.FetchedAt, &h.SHA)
-		if err != nil {
-			continue
+		if err := rows.Scan(&h.ChunkID, &h.DocID, &h.Text, &h.URL, &h.Title, &h.DocType, &h.FetchedAt, &h.SHA); err != nil {
+			return nil, err
 		}
-		hits = append(hits, h)
+		byID[h.ChunkID] = h
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	hits := make([]Hit, 0, len(byID))
+	for _, id := range ids {
+		if h, ok := byID[id]; ok {
+			hits = append(hits, h)
+		}
 	}
 	return hits, nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -104,4 +105,31 @@ func TestQueryEscaping(t *testing.T) {
 	if len(ids) != 1 {
 		t.Fatalf("expected match, got %v", ids)
 	}
+}
+
+func TestVectorSearchConcurrent(t *testing.T) {
+	db := openTestDB(t)
+	id, _, err := db.UpsertDoc(DocInput{URL: "https://example.com/v", SHA: "v"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ReplaceChunks(id, []string{"a", "b"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	ids, _, _ := db.DocChunks(id)
+	if err := db.SaveVectors("m", map[int64][]float32{ids[0]: {1, 0}, ids[1]: {0.6, 0.8}}); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			got, err := db.VectorSearch(context.Background(), []float32{2, 0}, 5)
+			if err != nil || len(got) != 2 || got[0] != ids[0] {
+				t.Errorf("got %v, %v", got, err)
+			}
+		}()
+	}
+	wg.Wait()
 }

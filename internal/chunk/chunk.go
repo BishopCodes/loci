@@ -2,7 +2,10 @@
 // pieces, preferring heading and paragraph boundaries.
 package chunk
 
-import "strings"
+import (
+	"strings"
+	"unicode/utf8"
+)
 
 // Chunk is one retrieval unit of a document.
 type Chunk struct {
@@ -26,6 +29,18 @@ func Split(text string, maxRunes, overlap int) []Chunk {
 	}
 	var out []Chunk
 	pos := 0
+	// byteAt advances a cursor instead of rescanning text from the start for
+	// every chunk, which was quadratic in document size.
+	cursorRune, cursorByte := 0, 0
+	byteAt := func(runePos int) int {
+		if runePos < cursorRune {
+			cursorRune, cursorByte = 0, 0
+		}
+		for ; cursorRune < runePos; cursorRune++ {
+			cursorByte += utf8.RuneLen(runes[cursorRune])
+		}
+		return cursorByte
+	}
 	for pos < len(runes) {
 		end := pos + maxRunes
 		if end > len(runes) {
@@ -36,7 +51,7 @@ func Split(text string, maxRunes, overlap int) []Chunk {
 		}
 		seg := strings.TrimSpace(string(runes[pos:end]))
 		if seg != "" {
-			out = append(out, Chunk{Seq: len(out), Text: seg, StartByte: runePosToByte(text, pos)})
+			out = append(out, Chunk{Seq: len(out), Text: seg, StartByte: byteAt(pos)})
 		}
 		if end == len(runes) {
 			break
@@ -81,15 +96,4 @@ func lastHeadingBoundary(window string) int {
 		}
 	}
 	return best
-}
-
-func runePosToByte(s string, runePos int) int {
-	count := 0
-	for i := range s {
-		if count == runePos {
-			return i
-		}
-		count++
-	}
-	return len(s)
 }

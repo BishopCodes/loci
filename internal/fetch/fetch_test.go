@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"loci/internal/config"
+	"loci/internal/netguard"
 )
 
 func testCfg() *config.Config {
@@ -110,12 +111,12 @@ func TestRobotsParsing(t *testing.T) {
 
 func TestUnsafeIP(t *testing.T) {
 	for _, ip := range []string{"127.0.0.1", "10.0.0.5", "192.168.1.1", "169.254.169.254", "::1", "fe80::1"} {
-		if !unsafeIP(parseIP(ip)) {
+		if !netguard.UnsafeIP(parseIP(ip)) {
 			t.Errorf("%s should be unsafe", ip)
 		}
 	}
 	for _, ip := range []string{"93.184.216.34", "8.8.8.8"} {
-		if unsafeIP(parseIP(ip)) {
+		if netguard.UnsafeIP(parseIP(ip)) {
 			t.Errorf("%s should be safe", ip)
 		}
 	}

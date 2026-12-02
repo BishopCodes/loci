@@ -16,7 +16,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// DB wraps the sqlite file with an in-memory vector cache.
+// DB wraps the sqlite file with an in-memory vector cache. Cached vectors are
+// normalized to unit length.
 type DB struct {
 	sqlDB *sql.DB
 	path  string
@@ -180,13 +181,17 @@ func (db *DB) ReplaceChunks(docID int64, texts []string, startBytes []int) error
 	if _, err := tx.Exec(`DELETE FROM chunks WHERE doc_id = ?`, docID); err != nil {
 		return err
 	}
+	ins, err := tx.Prepare(`INSERT INTO chunks(doc_id, seq, text, start_byte) VALUES(?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer ins.Close()
 	for i, t := range texts {
 		sb := 0
 		if i < len(startBytes) {
 			sb = startBytes[i]
 		}
-		if _, err := tx.Exec(`INSERT INTO chunks(doc_id, seq, text, start_byte) VALUES(?,?,?,?)`,
-			docID, i, t, sb); err != nil {
+		if _, err := ins.Exec(docID, i, t, sb); err != nil {
 			return err
 		}
 	}
@@ -254,11 +259,14 @@ func (db *DB) SaveVectors(model string, vecs map[int64][]float32) error {
 		return err
 	}
 	defer tx.Rollback()
+	ins, err := tx.Prepare(`INSERT INTO vectors(chunk_id, model, dim, vec) VALUES(?,?,?,?)
+		ON CONFLICT(chunk_id) DO UPDATE SET model=excluded.model, dim=excluded.dim, vec=excluded.vec`)
+	if err != nil {
+		return err
+	}
+	defer ins.Close()
 	for id, v := range vecs {
-		blob := encodeVec(v)
-		if _, err := tx.Exec(`INSERT INTO vectors(chunk_id, model, dim, vec) VALUES(?,?,?,?)
-			ON CONFLICT(chunk_id) DO UPDATE SET model=excluded.model, dim=excluded.dim, vec=excluded.vec`,
-			id, model, dim, blob); err != nil {
+		if _, err := ins.Exec(id, model, dim, encodeVec(v)); err != nil {
 			return err
 		}
 	}
@@ -296,7 +304,7 @@ func (db *DB) loadVecCacheLocked() error {
 		if err := rows.Scan(&id, &blob); err != nil {
 			return err
 		}
-		db.vecCache[id] = decodeVec(blob)
+		db.vecCache[id] = normalize(decodeVec(blob))
 	}
 	db.vecLoaded = true
 	return rows.Err()
@@ -373,20 +381,33 @@ func decodeVec(b []byte) []float32 {
 	return v
 }
 
-func cosine(a, b []float32) float64 {
-	if len(a) == 0 || len(a) != len(b) {
+// normalize returns v scaled to unit length (v itself when it is all zeros).
+func normalize(v []float32) []float32 {
+	var n float64
+	for _, f := range v {
+		n += float64(f) * float64(f)
+	}
+	if n == 0 {
+		return v
+	}
+	inv := 1 / math.Sqrt(n)
+	out := make([]float32, len(v))
+	for i, f := range v {
+		out[i] = float32(float64(f) * inv)
+	}
+	return out
+}
+
+// dot is the cosine of two unit vectors; mismatched lengths score 0.
+func dot(a, b []float32) float64 {
+	if len(a) != len(b) {
 		return 0
 	}
-	var dot, na, nb float64
+	var s float64
 	for i := range a {
-		dot += float64(a[i]) * float64(b[i])
-		na += float64(a[i]) * float64(a[i])
-		nb += float64(b[i]) * float64(b[i])
+		s += float64(a[i]) * float64(b[i])
 	}
-	if na == 0 || nb == 0 {
-		return 0
-	}
-	return dot / math.Sqrt(na*nb)
+	return s
 }
 
 func orEmpty(s, def string) string {

@@ -129,6 +129,10 @@ func DefaultConfigPath() string { return filepath.Join(DefaultConfigDir(), "conf
 // ProfileDir is the persistent chromium profile used for captcha persistence.
 func (c *Config) ProfileDir() string { return filepath.Join(c.DataDir, "profile") }
 
+// BrowserStatePath holds cookies saved after a solved verification, which
+// headless renders reuse.
+func (c *Config) BrowserStatePath() string { return filepath.Join(c.DataDir, "browser-state.json") }
+
 // DBPath is the sqlite file location.
 func (c *Config) DBPath() string { return filepath.Join(c.DataDir, "loci.db") }
 

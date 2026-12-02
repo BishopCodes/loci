@@ -19,6 +19,7 @@ import (
 
 	"loci/internal/browser"
 	"loci/internal/config"
+	"loci/internal/netguard"
 )
 
 // Doc types recognized by the pipeline.
@@ -62,16 +63,19 @@ type Fetcher struct {
 // New builds a Fetcher. If allowOverride is non-nil it replaces the SSRF dial
 // guard (tests only).
 func New(cfg *config.Config, log *slog.Logger) *Fetcher {
-	f := &Fetcher{cfg: cfg, limiter: newDomainLimiter(cfg), robots: newRobotsCache(cfg), log: log}
+	f := &Fetcher{cfg: cfg, limiter: newDomainLimiter(cfg), log: log}
+	transport := &http.Transport{
+		ForceAttemptHTTP2: true,
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
+		DialContext:       f.dialGuard,
+	}
 	f.client = &http.Client{
-		Timeout: time.Duration(cfg.HTTP.TimeoutSeconds) * time.Second,
-		Transport: &http.Transport{
-			ForceAttemptHTTP2: true,
-			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
-			DialContext:       f.dialGuard,
-		},
+		Timeout:       time.Duration(cfg.HTTP.TimeoutSeconds) * time.Second,
+		Transport:     transport,
 		CheckRedirect: checkRedirect,
 	}
+	// robots.txt requests go to the same untrusted hosts, so they share the guard.
+	f.robots = newRobotsCache(cfg, &http.Client{Timeout: 8 * time.Second, Transport: transport, CheckRedirect: checkRedirect})
 	return f
 }
 
@@ -95,7 +99,24 @@ func (f *Fetcher) FetchWithBrowser(ctx context.Context, rawurl string, br browse
 	return nil, err
 }
 
+// viaBrowser applies the HTTP path's policy (scheme, private hosts, robots,
+// rate limit) before handing the URL to the browser.
 func (f *Fetcher) viaBrowser(ctx context.Context, rawurl string, br browser.Backend) (*Doc, error) {
+	u, err := parseHTTPURL(rawurl)
+	if err != nil {
+		return nil, err
+	}
+	if !f.cfg.HTTP.AllowPrivateHost {
+		if err := netguard.CheckHost(ctx, u.Hostname()); err != nil {
+			return nil, err
+		}
+	}
+	if err := f.robots.allowed(ctx, u); err != nil {
+		return nil, err
+	}
+	if err := f.limiter.wait(ctx, u.Host); err != nil {
+		return nil, err
+	}
 	res, err := br.Render(ctx, rawurl, f.cfg.Browser.Mode == config.BrowserSolve)
 	if err != nil {
 		return nil, fmt.Errorf("browser render: %w", err)
@@ -142,18 +163,20 @@ func (f *Fetcher) Fetch(ctx context.Context, rawurl string) (*Doc, error) {
 		return nil, err
 	}
 	final := resp.Request.URL.String()
+	ct := resp.Header.Get("Content-Type")
+	dt := docType(ct, body)
 
-	if isChallengeStatus(resp.StatusCode) || LooksLikeChallenge(string(body)) {
+	// Only markup can carry a challenge page; sniffing a PDF wastes a copy of it.
+	if isChallengeStatus(resp.StatusCode) || ((dt == TypeHTML || dt == TypeText) && LooksLikeChallenge(string(body))) {
 		return nil, fmt.Errorf("%w: status %d from %s", ErrBotChallenge, resp.StatusCode, final)
 	}
 	if resp.StatusCode >= 400 {
 		return nil, fmt.Errorf("http %d for %s", resp.StatusCode, final)
 	}
 
-	ct := resp.Header.Get("Content-Type")
 	doc := &Doc{
 		URL: rawurl, FinalURL: final, Status: resp.StatusCode,
-		ContentType: ct, Body: body, DocType: docType(ct, body),
+		ContentType: ct, Body: body, DocType: dt,
 		Etag: resp.Header.Get("ETag"), LastMod: resp.Header.Get("Last-Modified"),
 	}
 	return doc, nil
@@ -178,7 +201,7 @@ func parseHTTPURL(raw string) (*url.URL, error) {
 }
 
 // dialGuard rejects private/loopback/link-local/metadata destinations at dial
-// time (after DNS), which also defeats classic DNS rebinding.
+// time and dials only the addresses it vetted, which defeats DNS rebinding.
 func (f *Fetcher) dialGuard(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -188,7 +211,7 @@ func (f *Fetcher) dialGuard(ctx context.Context, network, addr string) (net.Conn
 		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(host, port))
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if unsafeIP(ip) {
+		if netguard.UnsafeIP(ip) {
 			return nil, fmt.Errorf("blocked dial to private/reserved address %s", host)
 		}
 		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(host, port))
@@ -198,17 +221,20 @@ func (f *Fetcher) dialGuard(ctx context.Context, network, addr string) (net.Conn
 		return nil, err
 	}
 	for _, ia := range ips {
-		if unsafeIP(ia.IP) {
+		if netguard.UnsafeIP(ia.IP) {
 			return nil, fmt.Errorf("blocked dial: %s resolves to private/reserved address %s", host, ia.IP)
 		}
 	}
-	return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(host, port))
-}
-
-func unsafeIP(ip net.IP) bool {
-	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
-		ip.IsUnspecified() || ip.IsInterfaceLocalMulticast() || ip.Equal(net.IPv4(169, 254, 169, 254)) ||
-		ip.IsMulticast()
+	// Dial the vetted addresses: resolving again in the dialer would let a
+	// rebinding DNS server swap in a private one.
+	err = fmt.Errorf("no addresses for %s", host)
+	for _, ia := range ips {
+		var conn net.Conn
+		if conn, err = (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(ia.IP.String(), port)); err == nil {
+			return conn, nil
+		}
+	}
+	return nil, err
 }
 
 func checkRedirect(req *http.Request, via []*http.Request) error {
@@ -229,13 +255,6 @@ func checkRedirect(req *http.Request, via []*http.Request) error {
 // challenge detection
 // ---------------------------------------------------------------------------
 
-var challengeMarkers = []string{
-	"anomaly-modal", "challenge-platform", "cf-challenge", "cf_chl_", "just a moment",
-	"g-recaptcha", "grecaptcha", "hcaptcha", "px-captcha", "perimeterx",
-	"verify you are human", "enable javascript and cookies to continue",
-	"_cf_chl_opt", "datadome", "captcha-delivery",
-}
-
 // IsChallengeStatus reports whether an HTTP status implies a bot wall.
 func IsChallengeStatus(code int) bool { return isChallengeStatus(code) }
 
@@ -250,15 +269,7 @@ func isChallengeStatus(code int) bool {
 }
 
 // LooksLikeChallenge sniffs a body for bot-wall fingerprints.
-func LooksLikeChallenge(body string) bool {
-	low := strings.ToLower(body)
-	for _, m := range challengeMarkers {
-		if strings.Contains(low, m) {
-			return true
-		}
-	}
-	return false
-}
+func LooksLikeChallenge(body string) bool { return browser.LooksLikeChallenge(body) }
 
 // ---------------------------------------------------------------------------
 // helpers

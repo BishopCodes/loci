@@ -50,3 +50,12 @@ func texts(cs []Chunk) []string {
 	}
 	return out
 }
+
+func TestSplitStartBytes(t *testing.T) {
+	text := strings.Repeat("Größe façade naïve — ünïcödé paragraph text.\n\n", 400)
+	for _, c := range Split(text, 300, 40) {
+		if !strings.HasPrefix(text[c.StartByte:], strings.Fields(c.Text)[0]) {
+			t.Fatalf("chunk %d: StartByte %d does not point at its text", c.Seq, c.StartByte)
+		}
+	}
+}

@@ -154,7 +154,7 @@ func pageTitle(n *html.Node) string {
 
 func collectLinks(n *html.Node) []string {
 	var links []string
-	gq := goquery.NewDocumentFromNode(rootClone(n))
+	gq := goquery.NewDocumentFromNode(n) // read-only walk, no copy needed
 	seen := map[string]bool{}
 	gq.Find("a[href]").Each(func(_ int, s *goquery.Selection) {
 		h, _ := s.Attr("href")
@@ -171,19 +171,6 @@ func collectLinks(n *html.Node) []string {
 		}
 	})
 	return links
-}
-
-// rootClone re-parses the subtree into an independent document for goquery.
-func rootClone(n *html.Node) *html.Node {
-	var sb strings.Builder
-	if err := html.Render(&sb, n); err != nil {
-		return n
-	}
-	clone, err := html.Parse(bytes.NewReader([]byte(sb.String())))
-	if err != nil {
-		return n
-	}
-	return clone
 }
 
 func plainFromHTMLDoc(n *html.Node) string {
