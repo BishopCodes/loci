@@ -7,7 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"slices"
@@ -66,8 +68,15 @@ func New(cfg *config.Config, log *slog.Logger) (*Service, error) {
 	return svc, nil
 }
 
-// Close releases resources.
-func (s *Service) Close() error { return s.Store.Close() }
+// Close releases resources, including a running browser and its driver.
+func (s *Service) Close() error {
+	var errs []error
+	if c, ok := s.Browser.(io.Closer); ok {
+		errs = append(errs, c.Close())
+	}
+	errs = append(errs, s.Store.Close())
+	return errors.Join(errs...)
+}
 
 // ---------------------------------------------------------------------------
 // Search
@@ -350,16 +359,17 @@ func (s *Service) Crawl(ctx context.Context, seed string, maxPages int, sameDoma
 	if err != nil {
 		return nil, err
 	}
-	visited := map[string]bool{}
+	// seen marks URLs when they are queued, not fetched, so a link repeated on
+	// every page is queued once instead of once per page.
+	seen := map[string]bool{seed: true}
 	queue := []string{seed}
 	out := &CrawlOutcome{}
 	for len(queue) > 0 && out.Fetched+out.Unchanged < maxPages {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		u := queue[0]
 		queue = queue[1:]
-		if visited[u] {
-			continue
-		}
-		visited[u] = true
 		doc, err := s.Fetcher.FetchWithBrowser(ctx, u, s.Browser)
 		if err != nil {
 			out.Failed = append(out.Failed, fmt.Sprintf("%s: %v", u, err))
@@ -385,7 +395,7 @@ func (s *Service) Crawl(ctx context.Context, seed string, maxPages int, sameDoma
 		sort.Strings(links)
 		for _, l := range links {
 			l = strings.SplitN(l, "#", 2)[0]
-			if visited[l] {
+			if seen[l] {
 				continue
 			}
 			host, err := domainOf(l)
@@ -395,6 +405,7 @@ func (s *Service) Crawl(ctx context.Context, seed string, maxPages int, sameDoma
 			if sameDomain && host != seedHost {
 				continue
 			}
+			seen[l] = true
 			queue = append(queue, l)
 		}
 	}

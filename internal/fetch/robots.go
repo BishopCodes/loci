@@ -30,12 +30,8 @@ type robotsEntry struct {
 
 var serpHosts = []string{"duckduckgo.com", "mojeek.com", "bing.com"}
 
-func newRobotsCache(cfg *config.Config) *robotsCache {
-	return &robotsCache{
-		cfg:     cfg,
-		entries: map[string]*robotsEntry{},
-		client:  &http.Client{Timeout: 8 * time.Second, Transport: &http.Transport{ForceAttemptHTTP2: true}},
-	}
+func newRobotsCache(cfg *config.Config, client *http.Client) *robotsCache {
+	return &robotsCache{cfg: cfg, entries: map[string]*robotsEntry{}, client: client}
 }
 
 func (rc *robotsCache) allowed(ctx context.Context, u *url.URL) error {
